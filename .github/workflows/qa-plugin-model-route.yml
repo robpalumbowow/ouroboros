@@ -1,0 +1,763 @@
+# Temporary QA only: put this file at .github/workflows/qa-plugin-model-route.yml
+# in a workflow-only child commit. Set BASE, EXPECTED_COMMIT and EXPECTED_TREE
+# to the reviewed comparison base, candidate commit and candidate tree. Review both commits before
+# the one push to a new branch matching the exact filter below. To repeat, review a new branch and
+# its bindings first. Never include the workflow commit in the PR.
+name: Model rules · targeted Ubuntu qualification
+'on':
+  push:
+    branches: [qa/plugin-model-route]
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: ${{ github.event.created && !github.event.deleted && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [core, webkit, chromium]
+    env:
+      LANE: ${{ matrix.lane }}
+      # Exact contribution base, not the empty before-SHA of a branch creation.
+      BASE: 07191d4a4de50b7c55fb05ff4fb8fe5d0538d8fa
+      EXPECTED_COMMIT: 58df4fd929747236f79ebc26ac54d78caaae7844
+      EXPECTED_TREE: 67c2c4910e60fcc03e1e915b42f3165bd0e2ea15
+      ROUTE_TESTS: |-
+        tests/test_extension_model_routing.py
+        tests/test_model_routing_settings.py
+        tests/test_route_rules.py
+        tests/test_route_rules_round.py
+        tests/test_work_sources.py
+      REQUIRED_SUPPORT: |-
+        tests/test_client_contract_doc.py
+        tests/test_gateway_parity.py
+        tests/test_client_contract_doc.py::test_the_client_work_lead_contract_names_every_published_chooser
+        tests/test_gateway_parity.py::test_gateway_contract_endpoint_index_matches_router_and_types
+        tests/test_extension_call_stop.py::test_async_handler_freezes_its_receipt_before_loop_callbacks
+        tests/test_processing_tier_choice.py::test_choosing_rules_replies_with_the_ordinary_tier_for_new_work
+        tests/test_processing_tier_choice.py::test_legacy_ultrafast_on_a_rules_project_cannot_leak_into_new_work_or_return_on_exit
+        tests/test_work_lead.py::test_queued_rules_do_not_hide_an_already_named_lead
+        tests/test_work_lead.py::test_a_queued_owner_follow_is_not_a_choice_left_to_the_router
+    steps:
+      - name: Prepare a fresh runner-local evidence root
+        id: init
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          QA="$RUNNER_TEMP/route-qa"
+          mkdir -- "$QA"  # Never reuse a producer's receipts.
+          mkdir -- "$QA"/{private,public}
+          printf 'QA=%s\nPLAYWRIGHT_BROWSERS_PATH=%s/private/browsers\n' "$QA" "$QA" >> "$GITHUB_ENV"
+          cat > "$QA/private/check.bash" <<'BASH'
+          check() {
+            local name=$1 rc=0 receipt
+            shift
+            receipt="$QA/private/$name.status"
+            printf 'started\n' > "$receipt" || return 125
+            "$@" > "$QA/private/$name.stdout" 2>&1 || rc=$?
+            printf '%s\n' "$rc" > "$receipt" || return 125
+            if ((rc != 0)); then
+              printf '::error title=QA command exited nonzero::%s exit=%s\n' "$name" "$rc"
+            fi
+            return "$rc"
+          }
+          safe_check() {
+            local name=$1 seconds=$2
+            shift 2
+            check "$name" python -I -S scripts/safe_test.py --timeout "$seconds" \
+              --evidence-dir "$QA/private/safe-test/$name" -- "$@"
+          }
+          pytest_check() {
+            local name=$1 seconds=$2
+            local -a before_python=()
+            shift 2
+            # Apply the explicit comparison after the hermetic launcher scrubs the environment.
+            if [[ $name == size ]]; then
+              before_python=(env -u GITHUB_EVENT_NAME OURO_SIZE_RATCHET_BASE_REF="$BASE" OURO_BOOK_GROWTH_MODE=block)
+            fi
+            safe_check "$name" "$seconds" "${before_python[@]}" python -B "$QA/private/pytest-location.py" \
+              "$QA/private/$name.locations.jsonl" "$@" --ci-evidence-dir "$QA/private/$name"
+          }
+          BASH
+          cat > "$QA/private/pytest-location.py" <<'PY'
+          # The stock CI projection supplies nodeid, phase and exception type, not assertion location.
+          # This runner-local hook records only coordinates; it does not render errors or inspect locals.
+          import json
+          from pathlib import Path
+          import sys
+
+          repo = Path.cwd().resolve()
+          sys.path.insert(0, str(repo))  # Preserve python -m pytest's import of the checked-out candidate.
+          import pytest
+
+          target = Path(sys.argv[1])
+
+          def location(path, line):
+              try:
+                  return [Path(str(path)).resolve().relative_to(repo).as_posix(), int(line)]
+              except (OSError, ValueError, TypeError):
+                  return None
+
+          def record(node, phase, frames, test_site=None):
+              try:
+                  with target.open('a', encoding='utf-8') as stream:
+                      stream.write(json.dumps([node, phase, frames, test_site]) + '\n')
+              except OSError:
+                  pass  # Missing location affects diagnosis, never pytest's verdict.
+
+          class Locations:
+              @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+              def pytest_runtest_makereport(self, item, call):
+                  report = (yield).get_result()
+                  if report.failed:
+                      frames = [site for entry in (call.excinfo.traceback if call.excinfo else ())
+                                if (site := location(entry.path, entry.lineno + 1)) is not None]
+                      path, line, _ = report.location
+                      test_site = location(path, line + 1) if type(line) is int else None
+                      record(report.nodeid, report.when, frames[-8:], test_site)
+
+              def pytest_collectreport(self, report):
+                  crash = getattr(report.longrepr, 'reprcrash', None) if report.failed else None
+                  if crash is not None and (site := location(crash.path, crash.lineno)) is not None:
+                      record(report.nodeid, 'collect', [site])
+
+          raise SystemExit(pytest.main(sys.argv[2:], plugins=[Locations()]))
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind all checks to the workflow commit's only parent
+        id: bind
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pin in "$BASE" "$EXPECTED_COMMIT" "$EXPECTED_TREE"; do
+            [[ $pin =~ ^[0-9a-f]{40}$ ]] || { echo 'A reviewed base/commit/tree pin is missing'; exit 2; }
+          done
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          read -ra parents <<< "$(git rev-list --parents -n 1 HEAD)"
+          test "${#parents[@]}" = 2
+          candidate=${parents[1]}
+          test "$candidate" = "$EXPECTED_COMMIT"
+          test "$(git diff-tree --no-commit-id -r --name-status HEAD)" = $'A\t.github/workflows/qa-plugin-model-route.yml'
+          test "$(git rev-parse --verify "$BASE^{commit}")" = "$BASE"
+          git merge-base --is-ancestor "$BASE" "$candidate"
+          test "$BASE" != "$candidate"
+          tree=$(git rev-parse "$candidate^{tree}")
+          if [[ $tree != "$EXPECTED_TREE" ]]; then
+            printf '::error title=Wrong qualification tree::Expected %s, workflow parent has %s\n' "$EXPECTED_TREE" "$tree"
+            exit 1
+          fi
+          git switch --quiet --detach "$candidate"
+          test "$(git rev-parse HEAD)" = "$candidate"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf 'lane=%s\nworkflow_commit=%s\ncore_commit=%s\ncore_tree=%s\nexpected_tree=%s\nbase_commit=%s\nrun=%s/%s\n' \
+            "$LANE" "$GITHUB_SHA" "$candidate" "$tree" "$EXPECTED_TREE" "$BASE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            | tee "$QA/public/subject.txt" >> "$GITHUB_STEP_SUMMARY"
+      # setup-python-env's shipped interpreter and dependency-only uv commands, without persistent Actions caching.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: python
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        id: uv
+        with:
+          version: '0.13.13'
+          enable-cache: false
+      - name: Set up shipped Python and verify the locked environment
+        id: deps
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$QA/private/check.bash"
+          check shipped-python env PYTHON_STANDALONE_DEST="$RUNNER_TEMP/shipped-python" \
+            PYTHON_STANDALONE_INTERPRETER_ONLY=1 bash scripts/download_python_standalone.sh
+          check uv-sync uv sync --locked --extra browser --group dev --no-install-project \
+            --python "$RUNNER_TEMP/shipped-python/bin/python3"
+          # The header records this relative output argument. Match setup-python-env verbatim.
+          check uv-export uv export --locked --no-dev --extra browser --no-emit-project --no-hashes --no-annotate \
+            --output-file requirements-runtime.lock
+          check lock-verify git diff --exit-code -- requirements-runtime.lock
+          check python-version .venv/bin/python -I -S -c 'import platform, sqlite3; print("Python", platform.python_version(), "SQLite", sqlite3.sqlite_version)'
+          read -r versions < "$QA/private/python-version.stdout"
+          version_shape='^Python [0-9]+\.[0-9]+\.[0-9]+ SQLite [0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ ! $versions =~ $version_shape ]]; then
+            echo '::error title=Dependency setup incomplete::Python and SQLite version probe did not match its numeric format.'
+            exit 1
+          fi
+          printf '%s\n' "$versions" > "$QA/public/python.txt"
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4; ordinary Node lane from ci.yml
+        id: node
+        if: ${{ matrix.lane == 'core' }}
+        with:
+          node-version: '22'
+      - name: Targeted Python, Node, static, size and scale checks
+        id: core
+        if: ${{ matrix.lane == 'core' }}
+        # Command budgets total 76 min (including Node's 45s kill grace), before cleanup/reporting.
+        timeout-minutes: 80
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$QA/private/check.bash"
+          red=0
+          check git-diff timeout -k 5s 45s git diff --check "$BASE" HEAD || red=1
+          check ruff timeout -k 5s 120s python -m ruff check . --no-cache --select F --output-format json || red=1
+          if check npm-ci timeout -k 5s 240s npm --prefix web ci --ignore-scripts --no-audit --no-fund; then
+            check eslint timeout -k 5s 180s npm --prefix web run lint:undef || red=1
+          else
+            red=1
+          fi
+          safe_check domains 180 python scripts/check_domains.py || red=1
+          safe_check inventories 60 python scripts/regenerate_inventories.py --check || red=1
+          # Explicit scope: --selected can grow with the diff even with --defer-full.
+          # Run all cases in the five target modules, with no default marker deselection.
+          mapfile -t route_tests <<< "$ROUTE_TESTS"
+          pytest_check routing 480 -o addopts= -q --timeout=300 "${route_tests[@]}" || red=1
+          # Run the floor, changed top-level Python test modules and cheap boundary witnesses once,
+          # outside the already selected routing and UI lanes. Deleted tests are not runnable.
+          # Ordinary marker exclusions still apply; size and scale are measured separately.
+          if check supporting-scope timeout -k 5s 45s python -I -S -B -c '
+          import os
+          import runpy
+          import subprocess
+          import sys
+          from pathlib import PurePosixPath
+
+          selection = runpy.run_path("ouroboros/test_selection.py")
+          floor = selection["FLOOR_TESTS"]
+          if not floor:
+              raise SystemExit(2)
+          changed = os.fsdecode(subprocess.check_output([
+              "git", "diff", "--name-only", "--no-renames", "--diff-filter=ACMT", "-z",
+              os.environ["BASE"], "HEAD", "--",
+          ], timeout=30)).split("\0")
+          changed_tests = {p for p in changed if PurePosixPath(p).parent == PurePosixPath("tests")
+                           and selection["is_test_module"](p)}
+          witnesses = set(sys.argv[1:]) | set(os.environ["REQUIRED_SUPPORT"].splitlines())
+          if any(selection["voice_census_input"](p) for p in changed):
+              witnesses.add(selection["VOICE_CENSUS"])
+          separate = set(os.environ["ROUTE_TESTS"].splitlines()) | {"tests/test_model_rules_browser.py"}
+          print(*sorted((set(floor) | changed_tests | witnesses) - separate), sep="\n")
+          ' tests/test_domain_manifest.py tests/test_domain_report.py tests/test_architecture_facts.py \
+            tests/test_consciousness_switch_words.py tests/test_live_contracts.py tests/test_memory_reader_plugin.py \
+            tests/test_state_publication.py tests/test_vision_media.py tests/test_vision_media_send.py \
+            tests/test_loop_llm_call.py tests/test_vision_routing.py \
+            tests/test_work_reply_recipient.py tests/test_route_choice_state_machine.py \
+            tests/test_remote_engines.py tests/test_pricing.py \
+            tests/test_llm_claudexor.py::test_caller_control_before_create_proves_no_dispatch \
+            tests/test_model_concurrency.py::test_a_send_that_waited_rereads_then_is_admitted_again_and_a_refusal_sends_nothing \
+            && mapfile -t supporting_tests < "$QA/private/supporting-scope.stdout" && ((${#supporting_tests[@]})); then
+            supporting_args=()
+            for target in "${supporting_tests[@]}"; do
+              # A direct witness also runs when its whole module is in the changed-file scope.
+              if [[ $target != *::* ]] || ! grep -Fxq -- "${target%%::*}" "$QA/private/supporting-scope.stdout"; then
+                supporting_args+=("$target")
+              fi
+            done
+            pytest_check supporting 1020 -q --timeout=300 "${supporting_args[@]}" || red=1
+          else
+            red=1
+          fi
+          # run_tests.py enters safe_test itself; node.json is a separate test-lane receipt.
+          check node env OUROBOROS_TEST_EVIDENCE_ROOT="$QA/private/safe-test/node" \
+            timeout -k 45s 900s python scripts/run_tests.py --node --evidence-dir "$QA/private/node" || red=1
+          # Reuse post-merge's marker inventory; do not collect unrelated opt-in modules.
+          if check size-scope timeout -k 5s 45s python -I -S -B -c '
+          import sys
+          from pathlib import Path
+          root = Path.cwd()
+          sys.path.insert(0, str(root))
+          from scripts.post_merge_check import size_modules
+          modules = size_modules(root)
+          if not modules:
+              raise SystemExit(2)
+          print(*modules, sep="\n")
+          ' && mapfile -t size_tests < "$QA/private/size-scope.stdout" && ((${#size_tests[@]})); then
+            # A new-branch push is not a comparison under the book tests' event rule; use the explicit local pair.
+            pytest_check size 600 -o addopts= -q -m size_ratchet "${size_tests[@]}" || red=1
+          else
+            red=1
+          fi
+          pytest_check cost 480 -o addopts= -q -m 'scale and not integration' tests/test_cost_contract.py || red=1
+          exit "$red"
+      - name: Set up the requested Playwright engine and pinned driver Node
+        id: install_browser
+        if: ${{ matrix.lane != 'core' }}
+        timeout-minutes: 70
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$QA/private/check.bash"
+          # Like the host UI diagnostic lane: the headless fixture does not use Chrome for Testing.
+          check install-browser python -I -S scripts/ci_browser_install.py --pinned-node "$LANE"
+      - name: Drive model rules and record desktop and phone frames
+        id: browser
+        if: ${{ matrix.lane != 'core' }}
+        timeout-minutes: 9
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_UI_EVIDENCE_DIR: ${{ runner.temp }}/route-qa/private/frames
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$QA/private/check.bash"
+          pytest_check browser 480 -o addopts= -q -m ui_browser --timeout=420 \
+            "tests/test_model_rules_browser.py::test_by_my_rules_chooses_the_lead_of_a_new_task[$LANE]"
+      - name: Confirm the tracked source and index did not change
+        id: source_check
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^1")"
+          git diff --quiet HEAD --
+          git diff --cached --quiet HEAD --
+      - name: Reconcile producer exits, test evidence and allowlisted synthetic frames
+        id: evidence
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        env:
+          DEPS_OUTCOME: ${{ steps.deps.outcome }}
+          NODE_SETUP_OUTCOME: ${{ steps.node.outcome }}
+          CORE_OUTCOME: ${{ steps.core.outcome }}
+          BROWSER_INSTALL_OUTCOME: ${{ steps.install_browser.outcome }}
+          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
+          SOURCE_OUTCOME: ${{ steps.source_check.outcome }}
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          from collections import Counter
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          root = Path(os.environ['QA'])
+          private, public = root / 'private', root / 'public'
+          lane = os.environ['LANE']
+          steps = ('DEPS', 'NODE_SETUP', 'CORE', 'BROWSER_INSTALL', 'BROWSER', 'SOURCE')
+          step_results = {name.lower(): os.environ[name + '_OUTCOME'] or 'unknown' for name in steps}
+          required_steps = ('deps', 'source', *(('node_setup', 'core') if lane == 'core' else ('browser_install', 'browser')))
+          common = ('shipped-python', 'uv-sync', 'uv-export', 'lock-verify', 'python-version')
+          command_names = common + (('git-diff', 'ruff', 'npm-ci', 'eslint', 'domains', 'inventories', 'routing',
+                                     'supporting-scope', 'supporting', 'node', 'size-scope', 'size', 'cost')
+                                    if lane == 'core' else ('install-browser', 'browser'))
+          problems = []
+
+          def receipt(name):
+              try:
+                  with (private / f'{name}.status').open(encoding='ascii') as stream:
+                      value = stream.read(16).strip()
+              except FileNotFoundError:
+                  return {'state': 'not_attempted', 'exit': None}
+              except (OSError, ValueError):
+                  return {'state': 'receipt_unreadable', 'exit': None}
+              if value == 'started':
+                  return {'state': 'started_without_exit', 'exit': None}
+              if not re.fullmatch(r'[0-9]{1,3}', value) or int(value) > 255:
+                  return {'state': 'receipt_invalid', 'exit': None}
+              code = int(value)
+              state = ('exited_zero' if code == 0 else 'timeout_exit' if code == 124 else
+                       'wrapper_or_launch_error' if code in (125, 126, 127) else
+                       'abnormal_exit' if code >= 128 else 'exited_nonzero')
+              return {'state': state, 'exit': code}
+
+          checks = {name: receipt(name) for name in command_names}
+          lines = [f'step {name} outcome={outcome}' for name, outcome in step_results.items()]
+          lines += [f'command {name} state={rec["state"]} exit={rec["exit"]}' for name, rec in checks.items()]
+          (public / 'checks.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          problems.extend(f'{name}: step {step_results[name]}' for name in required_steps if step_results[name] != 'success')
+          problems.extend(f'{name}: {rec["state"]}' for name, rec in checks.items() if rec['exit'] != 0)
+
+          def launcher_gap(name):
+              # Read the outer owner's final record, not owner.json or a child/nested run's result.
+              try:
+                  runs = list((private / 'safe-test' / name).glob('run-*'))
+                  if len(runs) != 1:
+                      return 'owner run missing or ambiguous'
+                  with (runs[0] / 'result.json').open(encoding='utf-8') as stream:
+                      text = stream.read(524_289)
+                  result = json.loads(text) if len(text) <= 524_288 else None
+              except (OSError, ValueError):
+                  return 'result missing or unreadable'
+              if not isinstance(result, dict):
+                  return 'result malformed'
+              if result.get('execution') != 'executed' or result.get('launch_error') != '':
+                  return 'execution unconfirmed'
+              if result.get('stopped') != '':
+                  return 'interrupted or timed out' if result.get('stopped') else 'stop status unconfirmed'
+              if (result.get('containment_error') != '' or result.get('evidence_error') != ''
+                      or not isinstance(result.get('cleanup'), dict)):
+                  return 'teardown or evidence incomplete'
+              code = result.get('returncode')
+              if type(code) is not int or code != checks[name]['exit']:
+                  return 'exit unconfirmed or differs from shell status'
+              return ''
+
+          safe_tests = ('domains', 'inventories', 'routing', 'supporting', 'node', 'size', 'cost') if lane == 'core' else ('browser',)
+          for name in safe_tests:
+              if gap := launcher_gap(name):
+                  problems.append(f'{name}: safe_test {gap}')
+          proof = {'lane': lane, 'steps': step_results, 'checks': checks}
+          identity = {name: os.environ['GITHUB_' + name.upper()] for name in ('sha', 'run_id', 'run_attempt')}
+          # Every export stamps the workflow SHA. subject.txt also binds the tested parent and tree.
+          TEST_ID = re.compile(r'tests/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py(?:::[A-Za-z_][A-Za-z0-9_]*)*')
+          SOURCE_PATH = re.compile(r'(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|mjs|cjs)')
+          # Validate locations against the pinned tracked source; never publish fixture or workstation paths.
+          try:
+              tracked = set(os.fsdecode(subprocess.check_output(
+                  ['git', 'ls-tree', '-r', '--name-only', '-z', os.environ['EXPECTED_COMMIT']],
+                  stderr=subprocess.DEVNULL, timeout=30)).split('\0'))
+          except (OSError, subprocess.SubprocessError):
+              tracked = set()
+          proof['source_locations'] = 'tracked_paths_allowed' if tracked else 'source_inventory_unavailable'
+
+          def public_node(node):
+              head = node.split('[', 1)[0]
+              return head if len(head) <= 180 and TEST_ID.fullmatch(head) else '<id omitted>'
+
+          def named_counts(nodes):
+              # Count before removing parameter text; several cases can share a published name.
+              return {'count': len(nodes), 'by_name': dict(sorted(Counter(map(public_node, nodes)).items()))}
+
+          def public_location(site):
+              if not isinstance(site, list) or len(site) != 2:
+                  return None
+              path, line = site
+              if (isinstance(path, str) and len(path) <= 180 and path in tracked and SOURCE_PATH.fullmatch(path)
+                      and type(line) is int and 0 < line <= 1_000_000):
+                  return {'file': path, 'line': line}
+              return None
+
+          def runner_location(path, line, cwd=None):
+              try:
+                  repo = Path.cwd()
+                  resolved = ((cwd or repo) / path).resolve().relative_to(repo.resolve()).as_posix()
+              except (OSError, ValueError, TypeError):
+                  return None
+              return public_location([resolved, line])
+
+          def read_locations(label):
+              locations = {}
+              try:
+                  with (private / f'{label}.locations.jsonl').open(encoding='utf-8') as stream:
+                      for _ in range(2048):
+                          raw = stream.readline(32769)
+                          if not raw or not raw.endswith('\n'):
+                              break
+                          try:
+                              node, phase, frames, test_site = json.loads(raw)
+                              key = (node, phase)
+                              sites = [site for frame in frames if (site := public_location(frame)) is not None]
+                              value = (sites[-1] if sites else None, public_location(test_site))
+                              if key in locations and locations[key] != value:
+                                  locations[key] = (None, None)  # ambiguous report, no guessed coordinate
+                              else:
+                                  locations[key] = value
+                          except (ValueError, TypeError):
+                              continue
+              except (OSError, ValueError):
+                  pass
+              return locations
+
+          def project_report(row, locations):
+              error = row.get('error_type') or ''
+              where, home = locations.get((row['nodeid'], row['phase']), (None, None))
+              return dict(node=public_node(row['nodeid']), phase=row['phase'], outcome=row['outcome'],
+                          marked_xfail=row.get('wasxfail') is not None, is_subtest=bool(row.get('is_subtest')),
+                          error_type=error if isinstance(error, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', error) else None,
+                          failure_location=where, test_location=home)
+
+          def node_locations():
+              # TAP's diagnostic metadata only; never forward an assertion, TAP title, or captured test output.
+              try:
+                  with (private / 'node.stdout').open(encoding='utf-8', errors='replace') as stream:
+                      raw = stream.read(4_000_001)
+              except OSError:
+                  return {'locations': [], 'complete': False}
+              sections = re.split(r'^[ \t]*not ok [0-9]+[^\n]*\n', raw[:4_000_000], flags=re.M)
+              found = []
+              for section in sections[1:]:
+                  diagnostic = re.match(r'[ \t]*---\r?\n(.*?)^[ \t]*\.\.\.[ \t]*$', section, flags=re.M | re.S)
+                  if not diagnostic:
+                      continue
+                  body = diagnostic.group(1)
+                  site = re.search(r"^[ \t]+location: ['\"]?([^\r\n'\"]+?):([0-9]{1,7}):[0-9]+['\"]?[ \t]*$", body, re.M)
+                  error = re.search(r"^[ \t]+(?:name|code): ['\"]?([A-Za-z_][A-Za-z0-9_]{0,63})['\"]?[ \t]*$", body, re.M)
+                  if site and (place := runner_location(site[1].removeprefix('file://'), int(site[2]), Path.cwd() / 'web')):
+                      found.append({'name': place['file'], 'error_type': error[1] if error else None, 'location': place})
+              unlocated = len(sections) - 1 - len(found)
+              return {'locations': found[:16], 'omitted': max(0, len(found) - 16), 'unlocated': unlocated,
+                      'complete': len(raw) <= 4_000_000 and bool(found) and not unlocated}
+
+          def reconcile():
+              # Reuse the candidate's existing phase/inventory rules, not raw terminal or JUnit output.
+              sys.path.insert(0, str(Path.cwd()))
+              from scripts.post_merge_check import _cost_summary, _parent_calls, _ran_whole, read_session
+              from tests.ci_verdicts import expected_failures
+
+              def measure(label):
+                  try:
+                      data = read_session(private / label)
+                  except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                      problems.append(f'{label}: unreadable session export or journal')
+                      return None, {'evidence': 'unreadable'}
+                  current = data['final'] and data['github'] == identity and data['system'] == 'linux'
+                  if data['final'] and not current:
+                      problems.append(f'{label}: export belongs to another run, attempt or OS')
+                      return None, {'evidence': 'wrong_identity'}
+                  if not current:
+                      problems.append(f'{label}: no valid final results.json')
+                  rows = data['rows']
+                  observed = current or data['evidence']
+                  locations = read_locations(label)
+                  red_rows = [row for row in rows if row['outcome'] == 'failed' or row['phase'] == 'crash']
+                  red_rows += [dict(nodeid=node, phase='collect', outcome='failed', error_type='CollectionError')
+                               for node in data['collection']]
+                  other_rows = [row for row in rows if row['outcome'] != 'failed' and row['phase'] != 'crash'
+                                and (row['outcome'] != 'passed' or row.get('wasxfail') is not None)]
+                  diagnostic_rows = red_rows + other_rows
+                  subtests = [row for row in rows if row.get('is_subtest')]
+                  failed = {row['nodeid'] for row in rows if row['outcome'] == 'failed' or row['phase'] == 'crash'}
+                  xfailed = set(expected_failures(rows))
+                  skipped = {row['nodeid'] for row in rows if row['outcome'] == 'skipped'} - failed - xfailed
+                  report = dict(evidence='final' if current else 'partial_journal' if observed else 'missing',
+                                pytest_exit=data['exit'], collected=data['collected'],
+                                parent_calls=_parent_calls(data) if current else None,
+                                failed=named_counts(failed) if observed else None,
+                                skipped=named_counts(skipped) if observed else None,
+                                executed_xfailed=named_counts(xfailed) if current else None,
+                                subtest_reports=len(subtests) if observed else None,
+                                subtest_sample=[project_report(row, locations) for row in subtests[:8]],
+                                failed_reports=sum(row['outcome'] == 'failed' for row in rows) if observed else None,
+                                diagnostics=[project_report(row, locations) for row in diagnostic_rows[:24]],
+                                diagnostics_omitted=max(0, len(diagnostic_rows) - 24),
+                                collection_failed=named_counts(data['collection']) if current else None,
+                                collection_skipped=named_counts(data['collection_skips']) if current else None,
+                                unfinished=[public_node(n) for n in data['running'][:8]])
+                  return data if current else None, report
+
+              def whole_passes(session):
+                  if session is None:
+                      return set()
+                  marked = {row['nodeid'] for row in session['rows'] if row.get('wasxfail') is not None}
+                  return _ran_whole(session)[0] - marked
+
+              def focused(label, expected, *, required_modules=(), strict=False):
+                  session, report = measure(label)
+                  proof[label] = report
+                  if session is None:
+                      return
+                  chosen = session['selected'] or []
+                  collected_modules = {node.split('::', 1)[0] for node in chosen}
+                  skipped_modules = {node.split('::', 1)[0] for node in session['collection_skips']}
+                  observed_modules = collected_modules | skipped_modules
+                  expected_modules = {node.split('::', 1)[0] for node in expected}
+                  witnesses = {node for node in expected if '::' in node}
+                  passed = whole_passes(session)
+                  by_name = {}
+                  for case in chosen:
+                      by_name.setdefault(public_node(case), []).append(case)
+                  missing_witnesses = {name for name in witnesses if not by_name.get(name)
+                                       or len(by_name[name]) != len(set(by_name[name]))
+                                       or not passed.issuperset(by_name[name])}
+                  xfailed = expected_failures(session['rows'])
+                  executed = {row['nodeid'] for row in session['rows'] if not row.get('is_subtest') and row['phase'] == 'call'
+                              and (row['outcome'] != 'skipped' or row['nodeid'] in xfailed)}
+                  by_module = lambda nodes: Counter(node.split('::', 1)[0] for node in nodes)
+                  executed_counts, pass_counts = by_module(executed), by_module(passed)
+                  missing_required = set(required_modules) - pass_counts.keys()
+                  report.update(expected_modules=len(expected_modules), collected_modules=len(collected_modules),
+                                module_outcomes=[dict(module=public_node(module), executed=executed_counts[module],
+                                                      ordinary_whole_passes=pass_counts[module])
+                                                 for module in sorted(expected_modules)],
+                                zero_executed_modules=sorted(map(public_node, expected_modules - executed_counts.keys())),
+                                zero_ordinary_whole_pass_modules=sorted(map(public_node, expected_modules - pass_counts.keys())),
+                                missing_required_modules=sorted(map(public_node, missing_required)),
+                                missing_modules=sorted(map(public_node, expected_modules - observed_modules)),
+                                unexpected_modules=sorted(map(public_node, observed_modules - expected_modules)),
+                                missing_witnesses=sorted(map(public_node, missing_witnesses)),
+                                ordinary_whole_passes=len(passed))
+                  if not (chosen and passed and session['exit'] == checks[label]['exit'] == 0
+                          and not session['collection'] and report['failed']['count'] == 0
+                          and report['parent_calls'] is not None and observed_modules == expected_modules
+                          and not missing_witnesses and not missing_required):
+                      problems.append(f'{label}: the declared module scope or complete pytest evidence did not match')
+                  if strict and (session['collection_skips'] or len(chosen) != len(set(chosen)) or set(chosen) != passed):
+                      problems.append(f'{label}: every selected test must pass setup, call and teardown without skips or xfails')
+
+              if lane == 'core':
+                  focused('routing', set(os.environ['ROUTE_TESTS'].splitlines()), strict=True)
+                  try:
+                      supporting_files = set((private / 'supporting-scope.stdout').read_text(encoding='utf-8').splitlines())
+                  except (OSError, ValueError):
+                      supporting_files = set()
+                  required = set(os.environ['REQUIRED_SUPPORT'].splitlines())
+                  focused('supporting', supporting_files | required,
+                          required_modules={name for name in required if '::' not in name})
+
+                  from ouroboros.preflight_node import candidate_node_tests
+                  from scripts.post_merge_bisect import confirmed_node_exit
+                  node_files = candidate_node_tests(Path.cwd())
+                  try:
+                      node_receipt = json.loads((private / 'node/node.json').read_text(encoding='utf-8'))
+                  except (OSError, ValueError):
+                      node_receipt = None
+                  exit_code = checks['node']['exit']
+                  node_exit = confirmed_node_exit(exit_code, node_receipt) if exit_code is not None else None
+                  required_node = {'tests/settings_model_rules.test.js', 'tests/ui_primitives.test.js'}
+                  missing_node = sorted(required_node - set(node_files))
+                  node_ok = not missing_node and node_exit == 0
+                  proof['node'] = {'test_exit': node_exit if node_exit in (0, 1) else None,
+                                   'full_scope_files': len(node_files), 'missing_required_files': missing_node,
+                                   'verified': node_ok}
+                  if node_exit == 1:
+                      proof['node']['diagnostics'] = node_locations()
+                  if not node_ok:
+                      problems.append('node: complete web lane did not pass with a matching terminal receipt')
+
+                  size, proof['size'] = measure('size')
+                  book = 'tests/test_reference_book_budgets.py::test_'
+                  smoke = 'tests/test_smoke.py::test_'
+                  size_cases = {book + 'a_change_does_not_grow_' + item for item in (
+                      'the_body_map', 'bible_or_the_prompts', 'first_request_low_max', 'first_request_nano')} | {
+                      book + 'every_book_chapter_fits_one_default_read',
+                      book + 'first_request_ratchet_is_symmetric_across_git_and_archive_and_includes_connections',
+                      smoke + 'no_oversized_modules', smoke + 'no_extremely_oversized_functions',
+                      smoke + 'size_ratchet_manifest_matches_live_tree', smoke + 'size_ratchet_transition_against_explicit_base',
+                      'tests/test_repo_health_smoke.py::test_checked_in_manifest_generator_check_is_exact',
+                  }
+                  size_passed = whole_passes(size)
+                  proof['size']['ordinary_whole_passes'] = len(size_passed) if size else None
+                  for nodeid in sorted(size_cases - size_passed):
+                      problems.append(f'Size check not passed: {nodeid}')
+                  try:
+                      size_modules = set((private / 'size-scope.stdout').read_text(encoding='utf-8').splitlines())
+                  except (OSError, ValueError):
+                      size_modules = set()
+                  if not (size and size['exit'] == 0 and not size['collection'] and not size['collection_skips']
+                          and _parent_calls(size) == size['collected'] == len(size_passed)
+                          and size_modules == {node.split('::', 1)[0] for node in size_passed}
+                          and Counter(size['selected'] or ()) == Counter(size_passed)):
+                      problems.append('size: the full marked selection did not pass setup, call and teardown')
+
+                  cost, proof['cost'] = measure('cost')
+                  # Known executed XFAILs stay visible; ordinary skips and incomplete runs cannot count as measurement.
+                  cost_outcome = 'success' if checks['cost']['exit'] == 0 else 'failure' if checks['cost']['exit'] == 1 else 'unknown'
+                  _, complete, measured = _cost_summary(cost, cost_outcome)
+                  cost_passed = whole_passes(cost)
+                  cost_file = 'tests/test_cost_contract.py::'
+                  owner_turn = cost_file + 'test_b4_owner_message_on_a_warm_process_is_flat[k30]'
+                  wal = cost_file + 'test_b7_each_duty_works_again_when_its_input_changes'
+                  wal_nodes = {f'{wal}[{params}]' for params in ('k30-wal_checkpoint_look', 'wal_checkpoint_look-k30')}
+                  known = len(expected_failures(cost['rows'])) if cost else None
+                  proof['cost'].update(measured=measured, known_executed_xfails=known,
+                                       ordinary_whole_passes=len(cost_passed) if cost else None,
+                                       owner_turn_passed=owner_turn in cost_passed, wal_companion_passed=bool(wal_nodes & cost_passed))
+                  if (not complete or cost['exit'] != checks['cost']['exit'] or cost['selected'] is None
+                          or owner_turn not in cost_passed or len(wal_nodes & cost_passed) != 1
+                          or any('k100' in node for node in cost['selected'])):
+                      problems.append('cost: incomplete k30 measurement or missing ordinary PASS for owner turn or WAL companion')
+              else:
+                  browser, proof['browser'] = measure('browser')
+                  target = f'tests/test_model_rules_browser.py::test_by_my_rules_chooses_the_lead_of_a_new_task[{lane}]'
+                  if not (browser and browser['exit'] == checks['browser']['exit'] == 0 and browser['collected'] == 1
+                          and browser['selected'] == [target] and not browser['collection'] and not browser['collection_skips']
+                          and _parent_calls(browser) == 1 and whole_passes(browser) == {target}):
+                      problems.append('browser: exactly one ordinary PASS is required in the requested engine')
+                  else:
+                      common = ('rules', 'card', 'sheet', 'receive', 'receive-end')
+                      desk = ('sheet-unset', 'rules-draft', 'receive-first', 'card-running', 'models', 'tool-model',
+                              'project-save', 'chat-unconfirmed', 'rules-local', 'card-queued', 'card-unapplied',
+                              'affected-lead', 'remove-rules')
+                      desk_dark = ('remove-conflict', 'unconfirmed', 'unreadable', 'skill-off', 'skill-gone')
+                      names = {f'rules-{size}-{place}-{theme}.png'
+                               for size, extra in (('desk', desk), ('phone', ('chat',)))
+                               for place in (*common, *extra) for theme in ('dark', 'light')}
+                      names |= {f'rules-desk-{place}-dark.png' for place in desk_dark}
+                      frames = proof['browser']['frames'] = []
+                      for name in sorted(names):
+                          frame = private / 'frames' / lane / name
+                          try:
+                              if not frame.is_file() or frame.is_symlink() or frame.resolve() != frame:
+                                  raise ValueError('wrong frame location')
+                              with frame.open('rb') as stream:
+                                  image = stream.read(2_000_001)
+                              if not image.startswith(b'\x89PNG\r\n\x1a\n') or len(image) > 2_000_000:
+                                  raise ValueError('wrong frame format or size')
+                              (public / name).write_bytes(image)
+                              frames.append(dict(name=name, bytes=len(image), sha256=hashlib.sha256(image).hexdigest()))
+                          except (OSError, ValueError):
+                              problems.append(f'Missing, oversized or invalid synthetic frame: {name}')
+
+          if checks.get('ruff', {}).get('exit') == 1:
+              # Only linter rule codes and positions, never its source-line or message payload.
+              try:
+                  with (private / 'ruff.stdout').open(encoding='utf-8') as stream:
+                      findings = json.loads(stream.read(1_000_000))
+                  proof['ruff'] = {'findings': len(findings), 'sample': [
+                      {'code': row['code'], 'location': runner_location(row['filename'], row['location']['row'])}
+                      for row in findings[:12] if re.fullmatch(r'F[0-9]{3}', row.get('code') or '')
+                      and type(row.get('location', {}).get('row')) is int]}
+              except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                  proof['ruff'] = {'findings': None, 'sample': []}
+
+          if step_results['deps'] == 'success':
+              try:
+                  reconcile()
+              except Exception:
+                  # No exception body, paths, raw stdout, settings, JUnit, journal or inventory leaves the runner.
+                  problems.append('Test evidence could not be reconciled (missing or malformed input or reader error)')
+          else:
+              problems.append('Test evidence is unavailable after dependency setup did not succeed')
+          proof.update(qualification='failed_or_incomplete' if problems else 'passed', issues=problems)
+          (public / 'cases.json').write_text(json.dumps(proof, separators=(',', ':')) + '\n', encoding='utf-8')
+          summary = ['### Targeted qualification', '', *(f'- `{line}`' for line in lines), '',
+                     f'Qualification: **{proof["qualification"]}**.', *(f'- {message}' for message in problems)]
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as stream:
+              stream.write('\n'.join(summary) + '\n')
+          for problem in problems[:12]:
+              print(problem)
+          raise SystemExit(bool(problems))
+          PY
+      - name: Upload subject, projected outcomes and allowlisted synthetic PNGs
+        id: upload
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: route-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/route-qa/public/subject.txt
+            ${{ runner.temp }}/route-qa/public/python.txt
+            ${{ runner.temp }}/route-qa/public/checks.txt
+            ${{ runner.temp }}/route-qa/public/cases.json
+            ${{ runner.temp }}/route-qa/public/rules-*.png
+          if-no-files-found: error
+          retention-days: 5
+      - name: Record step outcomes and evidence delivery separately
+        if: ${{ !cancelled() }}
+        env:
+          INIT: ${{ steps.init.outcome }}
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          BIND: ${{ steps.bind.outcome }}
+          PYTHON_SETUP: ${{ steps.python.outcome }}
+          UV_SETUP: ${{ steps.uv.outcome }}
+          PROJECTION: ${{ steps.evidence.outcome }}
+          UPLOAD: ${{ steps.upload.outcome }}
+        shell: bash
+        run: |
+          printf '\nPreparation: init=%s checkout=%s bind=%s Python=%s uv=%s.\nEvidence: projection/qualification=%s upload=%s.\n' \
+            "$INIT" "$CHECKOUT" "$BIND" "$PYTHON_SETUP" "$UV_SETUP" "$PROJECTION" "$UPLOAD" >> "$GITHUB_STEP_SUMMARY"
