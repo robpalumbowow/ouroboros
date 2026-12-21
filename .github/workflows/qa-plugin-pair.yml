@@ -1,0 +1,271 @@
+# Temporary only. Use this at .github/workflows/qa-plugin-pair.yml with test_qa_plugin_pair.py
+# at tests/system_e2e/test_qa_plugin_pair.py in one direct child of the reviewed core commit.
+# Pin that parent and its tree, and the reviewed Hub commit/tree at the tip of a fresh public QA branch.
+# Review these two added files and both pinned subjects before creating the core QA branch.
+# Expect ten cases, including a deterministic in-process source-to-router check of both
+# tied-timestamp orders with the quoted target visible at opening and held one conversation page earlier.
+# The installed Hub payload sends to the same loopback evaluator; no extra server, browser, or provider is needed.
+name: Paired model-plugin check
+'on':
+  push:
+    branches: [qa/plugin-pair]
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    if: ${{ github.event.created && !github.event.deleted && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PAIR_CORE_SHA: 58df4fd929747236f79ebc26ac54d78caaae7844
+      PAIR_CORE_TREE: 67c2c4910e60fcc03e1e915b42f3165bd0e2ea15
+      PAIR_HUB_SHA: 2bb6a74a18f5b4caedf7de1c5986000e76912b08
+      PAIR_HUB_TREE: 6a3d7d2a2ffba01568375b26e872b97bd4331894
+      HUB_BRANCH: qa/plugin-hub-router
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          # H.clone_repo uses local upload-pack; keep the tested parent and its history available in that clone.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify both reviewed subjects
+        id: bind
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          r="$RUNNER_TEMP/pair"
+          mkdir -m 700 "$r" "$r/home" "$r/evidence" "$r/pytest"
+          for pin in "$PAIR_CORE_SHA" "$PAIR_CORE_TREE" "$PAIR_HUB_SHA" "$PAIR_HUB_TREE"; do
+            [[ $pin =~ ^[0-9a-f]{40}$ ]] || { echo 'A reviewed commit/tree pin is missing'; exit 2; }
+          done
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PAIR_CORE_SHA"
+          test "$(git rev-parse "$PAIR_CORE_SHA^{tree}")" = "$PAIR_CORE_TREE"
+          test "$(git diff --name-status "$PAIR_CORE_SHA" HEAD)" = $'A\t.github/workflows/qa-plugin-pair.yml\nA\ttests/system_e2e/test_qa_plugin_pair.py'
+          test -z "$(git status --porcelain --untracked-files=all)"
+          [[ $HUB_BRANCH == qa/* ]] && git check-ref-format "refs/heads/$HUB_BRANCH"
+          env -i PATH=/usr/bin:/bin HOME="$r/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_TERMINAL_PROMPT=0 timeout -k 5s 180s git -c credential.helper= -c core.autocrlf=false \
+            clone --quiet --single-branch --no-tags --branch "$HUB_BRANCH" \
+            https://github.com/razzant/OuroborosHub.git "$r/hub" > "$r/hub.log" 2>&1 || {
+              echo '::error::hub_checkout_failed'; exit 1;
+            }
+          test "$(git -C "$r/hub" rev-parse HEAD)" = "$PAIR_HUB_SHA"
+          test "$(git -C "$r/hub" rev-parse 'HEAD^{tree}')" = "$PAIR_HUB_TREE"
+          test -z "$(git -C "$r/hub" status --porcelain --untracked-files=all)"
+          printf 'QA %s\n\nCore %s (tree %s)\n\nHub %s (tree %s)\n\nInstall path: catalog over file transport.\n' \
+            "$GITHUB_SHA" "$PAIR_CORE_SHA" "$PAIR_CORE_TREE" "$PAIR_HUB_SHA" "$PAIR_HUB_TREE" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.13.13'
+          enable-cache: false
+      - name: Prepare the dependency-only environment (no browser or harness binaries)
+        id: deps
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          r="$RUNNER_TEMP/pair"
+          {
+            PYTHON_STANDALONE_DEST="$r/python" PYTHON_STANDALONE_INTERPRETER_ONLY=1 bash scripts/download_python_standalone.sh &&
+            uv sync --locked --extra browser --group dev --no-install-project --python "$r/python/bin/python3"
+          } > "$r/deps.log" 2>&1 || { echo 'Locked dependency preparation failed; no test ran'; exit 1; }
+      - name: Run one keyless test module with only loopback
+        id: run_pair
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          r="$RUNNER_TEMP/pair"; py="$PWD/.venv/bin/python"
+          rc=0
+          sudo -- /usr/bin/unshare --net -- /bin/bash -euc '
+            /usr/sbin/ip link set dev lo up
+            uid=$1 gid=$2; shift 2
+            exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs "$@"
+          ' pair "$(id -u)" "$(id -g)" /usr/bin/env -i PATH="$PWD/.venv/bin:/usr/bin:/bin" HOME="$r/home" \
+            OUROBOROS_E2E_DEEP=mock OUROBOROS_DATA_DIR="$r/empty-operator-data" \
+            "$py" -I -S scripts/safe_test.py --timeout 1050 --evidence-dir "$r/evidence" -- \
+            /usr/bin/env PAIR_INSTALL=catalog PAIR_HUB="$r/hub" PAIR_HUB_SHA="$PAIR_HUB_SHA" PAIR_HUB_TREE="$PAIR_HUB_TREE" \
+            PAIR_CORE_SHA="$PAIR_CORE_SHA" PAIR_CORE_TREE="$PAIR_CORE_TREE" \
+            GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            "$py" -m pytest -o addopts= -o junit_family=legacy -q -p no:cacheprovider tests/system_e2e/test_qa_plugin_pair.py \
+            --ci-evidence-dir="$r/pytest" --junitxml="$r/pytest.xml" > "$r/run.log" 2>&1 || rc=$?
+          printf '%s\n' "$rc" > "$r/launcher.exit"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --quiet HEAD -- && git diff --cached --quiet HEAD -- || {
+            echo '::error::qa_checkout_changed'; exit 1;
+          }
+          exit "$rc"
+      - name: Project test phases and final launcher evidence
+        if: ${{ !cancelled() }}
+        env:
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          BIND: ${{ steps.bind.outcome }}
+          DEPS: ${{ steps.deps.outcome }}
+          RUN_PAIR: ${{ steps.run_pair.outcome }}
+        shell: bash
+        run: |
+          # Stdlib only, even when checkout or setup did not succeed. Keep all raw data on the disposable runner.
+          /usr/bin/python3 -I -S -B - "$RUNNER_TEMP/pair" <<'PY'
+          import json, os, re, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          r = Path(sys.argv[1])
+          test_file = "tests/system_e2e/test_qa_plugin_pair.py"
+          names = ("test_hub_installed", "test_same_reply_uses_linked_proposal", "test_indirect_reply_orders_late_card",
+                   "test_attachment_read_roundtrip",
+                   "test_busy_chat_start_task_and_clarification", "test_owner_choice_skips_router[explicit]",
+                   "test_owner_choice_skips_router[rules-off]", "test_stop_before_lead", "test_switch_router_package",
+                   "test_plugin_text_cost")
+          phases = ("setup", "call", "teardown")
+          phase_codes = (*phases, "crash")
+          errors = []
+
+          def read(path, limit):
+              with path.open(encoding="utf-8") as stream:
+                  text = stream.read(limit + 1)
+              if len(text) > limit:
+                  raise ValueError
+              return text
+
+          def object_or_empty(path):
+              try:
+                  data = json.loads(read(path, 524_288))
+                  if isinstance(data, dict):
+                      return data
+              except (OSError, ValueError):
+                  pass
+              return {}
+
+          rc = None
+          try:
+              value = read(r / "launcher.exit", 8).strip()
+              if re.fullmatch(r"[0-9]{1,3}", value) and int(value) <= 255:
+                  rc = int(value)
+          except (OSError, ValueError):
+              pass
+          for stage in ("CHECKOUT", "BIND", "DEPS", "RUN_PAIR"):
+              if os.environ.get(stage) != "success":
+                  errors.append(stage.lower() + "_not_successful")
+          if rc is None:
+              errors.append("launcher_exit_unavailable")
+          elif rc != 0:
+              errors.append(f"launcher_nonzero:{rc}")
+
+          # JUnit is only a line-number adjunct. It can have split/duplicate rows after a teardown error.
+          # Never print messages, tracebacks, assertion values, captured output, or paths from it.
+          lines = {name: set() for name in names}
+          line_pattern = re.compile(rf"(?m)^{re.escape(test_file)}:([1-9][0-9]{{0,4}}):[ \t]")
+          try:
+              for case in ET.fromstring(read(r / "pytest.xml", 4_194_304)).iter("testcase"):
+                  name = case.attrib.get("name", "")
+                  if name not in lines:
+                      continue
+                  for problem in case:
+                      if problem.tag not in ("failure", "error"):
+                          continue
+                      found = line_pattern.findall(problem.text or "")
+                      lines[name].update(map(int, found[:8]))
+                      start = case.attrib.get("line", "")  # legacy JUnit item location is zero-based
+                      if re.fullmatch(r"[0-9]{1,5}", start):
+                          lines[name].add(int(start) + 1)
+          except (OSError, ValueError, ET.ParseError):
+              pass
+
+          session = object_or_empty(r / "pytest/results.json")
+          identity = {key: os.environ["GITHUB_" + key.upper()] for key in ("sha", "run_id", "run_attempt")}
+          current = (session.get("format") == 1 and session.get("github") == identity
+                     and isinstance(session.get("environment"), dict) and session["environment"].get("platform") == "Linux")
+          if not current:
+              errors.append("pytest_final_unavailable_or_wrong_identity")
+          elif (not isinstance(session.get("collection_failures"), list) or session["collection_failures"]
+                or not isinstance(session.get("collection_skips"), list) or session["collection_skips"]):
+              errors.append("pytest_collection_failed_or_skipped")
+          elif (session.get("tests_collected") != len(names)
+                or not isinstance(session.get("selected_nodeids"), list)
+                or not all(isinstance(node, str) for node in session["selected_nodeids"])
+                or sorted(session["selected_nodeids"]) != sorted(f"{test_file}::{n}" for n in names)):
+              errors.append("pytest_selection_mismatch")
+          if current and session.get("session_exit_code") != rc:
+              errors.append("pytest_exit_mismatch")
+
+          def cases_from(rows):
+              cases = {name: [] for name in names}
+              exact = {f"{test_file}::{name}": name for name in names}
+              valid = isinstance(rows, list)
+              for row in rows if valid else ():
+                  if (not isinstance(row, dict) or not isinstance(row.get("nodeid"), str)
+                          or row["nodeid"] not in exact or row.get("is_subtest") is not False):
+                      valid = False
+                  else:
+                      cases[exact[row["nodeid"]]].append(row)
+              return cases, valid
+
+          # Incomplete runs may still have completed phase witnesses in the private journal. They never qualify the pair.
+          rows = session.get("reports") if current else None
+          if not current:
+              try:
+                  journal = read(r / "pytest/events.jsonl", 524_288).splitlines()
+              except (OSError, ValueError):
+                  journal = []
+              rows = []
+              for line in journal:
+                  try:
+                      event = json.loads(line)
+                  except ValueError:
+                      break  # an interrupted final append does not erase earlier phase records
+                  if isinstance(event, dict) and event.get("event") == "report":
+                      rows.append(event)
+          cases, valid = cases_from(rows)
+          if current and not valid:
+              errors.append("pytest_reports_invalid")
+          outcomes = []
+          for name, rows in cases.items():
+              passed = ([row.get("phase") for row in rows] == list(phases)
+                        and all(row.get("outcome") == "passed" and row.get("wasxfail") is None for row in rows))
+              status = ("pass" if passed and current else "observed_phases_only" if passed else
+                        "failed_or_incomplete" if rows else "not_observed")
+              outcomes.append(f"{name}: {status}")
+              if status != "pass":
+                  errors.append(f"{name}: {status}")
+              for row in rows:
+                  if row.get("outcome") == "passed" and row.get("wasxfail") is None and row.get("phase") in phases:
+                      continue
+                  phase = row.get("phase")
+                  outcome = row.get("outcome")
+                  error_type = row.get("error_type")
+                  error_type = error_type if isinstance(error_type, str) and re.fullmatch(
+                      r"[A-Za-z_][A-Za-z_0-9]{0,63}", error_type) else "unavailable"
+                  errors.append(f"{name}: {phase if phase in phase_codes else 'unknown_phase'} "
+                                f"{outcome if outcome in ('passed', 'failed', 'skipped') else 'unknown_outcome'} "
+                                f"type={error_type}")
+              if lines[name]:
+                  errors.append(f"{name}: test_lines=" + ",".join(map(str, sorted(lines[name])[:8])))
+
+          receipts = list((r / "evidence").glob("*/result.json"))
+          receipt = object_or_empty(receipts[0]) if len(receipts) == 1 else {}
+          reaped = (receipt.get("execution") == "executed" and rc is not None and receipt.get("returncode") == rc
+                    and receipt.get("containment_error") == receipt.get("launch_error") == receipt.get("evidence_error") == ""
+                    and isinstance(receipt.get("cleanup"), dict))
+          if not reaped:
+              errors.append("owned_teardown_unconfirmed")
+          if reaped and receipt.get("stopped") != "":
+              errors.append("launcher_interrupted_or_timed_out")
+          verdict = "failed_or_incomplete" if errors else "passed"
+          report = [f"pair: {verdict}", *outcomes, *dict.fromkeys(errors)]
+          print("\n".join(report))
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
+              stream.write("\n```text\n" + "\n".join(report) + "\n```\n")
+          sys.exit(bool(errors))
+          PY
