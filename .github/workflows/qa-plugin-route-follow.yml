@@ -1,0 +1,450 @@
+# Temporary QA: stage as .github/workflows/qa-plugin-route-follow.yml in a
+# single-parent workflow-only child of the verified candidate. Replace all pins
+# before review and one push to a new qa/plugin-route-follow. Keep that child out of the PR.
+name: Model rules · focused Ubuntu follow-up
+'on':
+  push:
+    branches: [qa/plugin-route-follow]
+permissions:
+  contents: read
+
+env:
+  BASE: 07191d4a4de50b7c55fb05ff4fb8fe5d0538d8fa
+  EXPECTED_COMMIT: 069cd13d535ecaf5117ba7d13ccc8e673c7e5d93
+  EXPECTED_TREE: b91be94f2db163107257c98b32b363536805fc51
+
+jobs:
+  qualify:
+    if: ${{ github.event.created && !github.event.deleted && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [routing, architecture, contracts, runtime, support]
+    env:
+      LANE: ${{ matrix.lane }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the disposable full-history checkout to the candidate
+        id: bind
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          QA="$RUNNER_TEMP/route-follow"
+          mkdir -- "$QA"
+          mkdir -- "$QA"/{private,public}
+          printf 'QA=%s\n' "$QA" >> "$GITHUB_ENV"
+          for pin in "$BASE" "$EXPECTED_COMMIT" "$EXPECTED_TREE"; do [[ $pin =~ ^[0-9a-f]{40}$ ]]; done
+          test "$BASE" = 07191d4a4de50b7c55fb05ff4fb8fe5d0538d8fa
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $EXPECTED_COMMIT"
+          test "$(git diff-tree --no-commit-id -r --name-status HEAD)" = $'A\t.github/workflows/qa-plugin-route-follow.yml'
+          git merge-base --is-ancestor "$BASE" "$EXPECTED_COMMIT"
+          test "$BASE" != "$EXPECTED_COMMIT"
+          test "$(git rev-parse "$EXPECTED_COMMIT^{tree}")" = "$EXPECTED_TREE"
+          git switch --quiet --detach "$EXPECTED_COMMIT"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.13.13'
+          enable-cache: false
+      - name: Prepare the same locked shipped Python environment
+        id: deps
+        timeout-minutes: 13
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            PYTHON_STANDALONE_DEST="$RUNNER_TEMP/shipped-python" PYTHON_STANDALONE_INTERPRETER_ONLY=1 \
+              bash scripts/download_python_standalone.sh
+            uv sync --locked --extra browser --group dev --no-install-project --python "$RUNNER_TEMP/shipped-python/bin/python3"
+            uv export --locked --no-dev --extra browser --no-emit-project --no-hashes --no-annotate --output-file requirements-runtime.lock
+            git diff --exit-code -- requirements-runtime.lock
+          } > "$QA/private/deps.log" 2>&1
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - name: Check the assigned scope, then run it once in safe_test
+        id: tests
+        timeout-minutes: 13
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          python -I -S -B - > "$QA/private/scope.log" 2>&1 <<'PY'
+          import json, os, runpy, subprocess
+          from pathlib import Path, PurePosixPath
+
+          def modules(names):
+              return {f'tests/test_{name}.py' for name in names.split()}
+
+          routing = modules('extension_model_routing model_routing_settings route_rules route_rules_round work_sources')
+          forced = modules('''domain_manifest domain_report architecture_facts consciousness_switch_words live_contracts
+                              memory_reader_plugin state_publication vision_media vision_media_send loop_llm_call vision_routing
+                              work_reply_recipient route_choice_state_machine remote_engines pricing client_contract_doc gateway_parity''')
+          witnesses = {f'tests/test_{pair}' for pair in '''
+          client_contract_doc.py::test_the_client_work_lead_contract_names_every_published_chooser
+          gateway_parity.py::test_gateway_contract_endpoint_index_matches_router_and_types
+          extension_call_stop.py::test_async_handler_freezes_its_receipt_before_loop_callbacks
+          processing_tier_choice.py::test_choosing_rules_replies_with_the_ordinary_tier_for_new_work
+          processing_tier_choice.py::test_legacy_ultrafast_on_a_rules_project_cannot_leak_into_new_work_or_return_on_exit
+          work_lead.py::test_queued_rules_do_not_hide_an_already_named_lead
+          work_lead.py::test_a_queued_owner_follow_is_not_a_choice_left_to_the_router
+          llm_claudexor.py::test_caller_control_before_create_proves_no_dispatch
+          model_concurrency.py::test_a_send_that_waited_rereads_then_is_admitted_again_and_a_refusal_sends_nothing
+          '''.split()}
+          # The new pair: the facade census and the spawn test that re-imports pytest_run.py. Both must fully pass.
+          witnesses |= {f'tests/test_{pair}' for pair in '''
+          architecture_facts.py::test_facade_module_query_lists_its_import_consumers
+          process_custody.py::test_update_quiesce_kills_service_recorded_by_worker_process
+          '''.split()}
+          select = runpy.run_path('ouroboros/test_selection.py')
+          changed = os.fsdecode(subprocess.check_output([
+              'git', 'diff', '--name-only', '--no-renames', '--diff-filter=ACMT', '-z', os.environ['BASE'], 'HEAD', '--'
+          ], timeout=30)).split('\0')
+          floor = set(select['FLOOR_TESTS'])
+          assert floor, 'missing floor'
+          changed_tests = {p for p in changed if PurePosixPath(p).parent == PurePosixPath('tests') and select['is_test_module'](p)}
+          voice = {select['VOICE_CENSUS']} if any(map(select['voice_census_input'], changed)) else set()
+          full = (floor | changed_tests | forced | voice) - routing - modules('model_rules_browser')
+          file_of = lambda t: t.split('::', 1)[0]
+          narrow = {w for w in witnesses if file_of(w) not in full}
+          expected = full | narrow
+          plan = {
+              'routing': routing,
+              'architecture': modules('architecture_facts domain_manifest domain_report generated_inventories'),
+              'contracts': modules('client_contract_doc gateway_parity contracts packaging_sync process_custody '
+                                   'hermetic_data_root preflight_process_containment smoke safety_policy host_message_voice'),
+              'runtime': modules('claudexor_served_runtime remote_engines vision_media vision_media_send '
+                                 'vision_media_recipient vision_routing loop_llm_call live_supervisor_route'),
+          }
+          plan['support'] = expected - set.union(*(s for n, s in plan.items() if n != 'routing'))
+          union = set.union(*plan.values())
+          assert union == expected | routing and sum(map(len, plan.values())) == len(union)
+          assert sum(len({file_of(t) for t in group}) for group in plan.values()) == len({file_of(t) for t in union})
+          assert all(w in union or file_of(w) in union for w in witnesses)
+          assert all(Path(file_of(t)).is_file() for t in union)
+          assert (len(routing), len(full), len(witnesses), len(narrow)) == (5, 41, 11, 3), 'reviewed scope changed'
+          d = Path(os.environ['QA']) / 'private'
+          (d / 'scope.json').write_text(json.dumps(dict(routing=sorted(routing), supporting=sorted(expected), witnesses=sorted(witnesses))))
+          (d / 'args').write_text('\n'.join(sorted(plan[os.environ['LANE']])) + '\n')
+          PY
+          cat > "$QA/private/pytest_run.py" <<'PY'
+          import faulthandler, json, sys
+          from pathlib import Path
+
+          d = Path(sys.argv[1])
+          repo = Path.cwd().resolve()
+          sys.path.insert(0, str(repo))
+          import pytest
+
+          class Diagnose:
+              @pytest.hookimpl(hookwrapper=True)
+              def pytest_runtest_protocol(self, item, nextitem):
+                  if item.nodeid != 'tests/test_architecture_facts.py::test_facade_module_query_lists_its_import_consumers':
+                      yield
+                      return
+                  with (d / 'facade-stack.txt').open('w') as stream:
+                      faulthandler.dump_traceback_later(45, repeat=True, file=stream)
+                      try:
+                          yield
+                      finally:
+                          faulthandler.cancel_dump_traceback_later()
+
+              @pytest.hookimpl(hookwrapper=True)
+              def pytest_runtest_makereport(self, item, call):
+                  report = (yield).get_result()
+                  if not report.failed or call.excinfo is None:
+                      return
+                  sites = []
+                  for entry in call.excinfo.traceback:
+                      try:
+                          sites.append([Path(str(entry.path)).resolve().relative_to(repo).as_posix(), entry.lineno + 1])
+                      except ValueError:
+                          pass
+                  timed_out = str(call.excinfo.value).startswith('Timeout (>') if call.excinfo.typename == 'Failed' else False
+                  with (d / 'locations.jsonl').open('a') as stream:
+                      stream.write(json.dumps([item.nodeid, report.when, sites[-6:], timed_out]) + '\n')
+
+          if __name__ == '__main__':  # a multiprocessing spawn child re-imports this file as __mp_main__
+              raise SystemExit(pytest.main(sys.argv[2:], plugins=[Diagnose()]))
+          PY
+          mapfile -t args < "$QA/private/args"
+          extra=()
+          if [[ $LANE == routing ]]; then extra=(-o addopts=); fi
+          printf 'started\n' > "$QA/private/test.exit"
+          rc=0
+          .venv/bin/python -I -S scripts/safe_test.py --temp-parent "$QA" --timeout 660 \
+            --evidence-dir "$QA/private/safe" -- "$GITHUB_WORKSPACE/.venv/bin/python" -B \
+            "$QA/private/pytest_run.py" "$QA/private" "${extra[@]}" -q --timeout=300 \
+            "${args[@]}" --ci-evidence-dir "$QA/private/pytest" > "$QA/private/test.log" 2>&1 || rc=$?
+          printf '%s\n' "$rc" > "$QA/private/test.exit"
+          exit "$rc"
+      - name: Compare Ruff F on both exact trees using one Ruff binary
+        id: lint
+        if: ${{ !cancelled() && matrix.lane == 'routing' && steps.deps.outcome == 'success' }}
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$QA/private"
+          printf 'started\n' > "$p/lint-setup.exit"
+          git worktree add --quiet --detach "$p/base" "$BASE" > "$p/lint-setup.log" 2>&1
+          test "$(git -C "$p/base" rev-parse HEAD)" = "$BASE"
+          printf '0\n' > "$p/lint-setup.exit"
+          # The arguments of LINT_ARGS in scripts/post_merge_check.py: with --exit-zero, findings keep status 0.
+          for side in base head; do
+            dir="$GITHUB_WORKSPACE"
+            if [[ $side == base ]]; then dir="$p/base"; fi
+            printf 'started\n' > "$p/ruff-$side.exit"
+            rc=0
+            (cd "$dir" && timeout -k 5s 120s "$GITHUB_WORKSPACE/.venv/bin/python" -m ruff check . --no-cache \
+              --select F --output-format json --exit-zero) > "$p/ruff-$side.json" 2> "$p/ruff-$side.log" || rc=$?
+            printf '%s\n' "$rc" > "$p/ruff-$side.exit"
+          done
+      - name: Project only counts, statuses and tracked coordinates
+        id: evidence
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        env:
+          DEPS: ${{ steps.deps.outcome }}
+          TESTS: ${{ steps.tests.outcome }}
+          LINT: ${{ steps.lint.outcome }}
+        shell: bash
+        run: |
+          python -I -B - <<'PY'
+          from collections import Counter
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+
+          root, lane = Path(os.environ['QA']), os.environ['LANE']
+          p = root / 'private'
+          identity = {k: os.environ[f'GITHUB_{k.upper()}'] for k in ('sha', 'run_id', 'run_attempt')}
+          subject = {k: os.environ[k] for k in ('BASE', 'EXPECTED_COMMIT', 'EXPECTED_TREE')}
+          report = dict(lane=lane, identity=identity, subject=subject, steps={k.lower(): os.environ[k] for k in ('DEPS', 'TESTS', 'LINT')})
+          git = lambda *args: subprocess.check_output(['git', *args], timeout=30, stderr=subprocess.DEVNULL)
+          tracked = set(os.fsdecode(git('ls-tree', '-r', '--name-only', '-z', 'HEAD')).split('\0')) - {''}
+          source_ok = git('rev-parse', 'HEAD').decode().strip() == subject['EXPECTED_COMMIT'] and not git('status', '--porcelain', '--untracked-files=no')
+          read = lambda name: (p / name).read_text()
+          def status(name):
+              try:
+                  value = read(name + '.exit').strip()
+              except OSError:
+                  return None
+              return int(value) if re.fullmatch(r'[0-9]{1,3}', value) else 'started_without_exit'
+
+          def location(path, line, allowed=tracked):
+              return [path, line] if (path in allowed and re.fullmatch(r'[\w./-]+', path, re.ASCII)
+                                      and type(line) is int and 0 < line < 1_000_000) else None
+
+          def public_node(node):
+              name = node.split('[', 1)[0]
+              return name if (len(name) <= 200 and re.fullmatch(r'tests/(?:[\w.-]+/)*[\w.-]+\.py(?:::\w+)*', name, re.ASCII)
+                              and name.split('::', 1)[0] in tracked) else '<omitted>'
+
+          def measure():
+              sys.path.insert(0, str(Path.cwd()))
+              from scripts.post_merge_check import _parent_calls, _ran_whole, read_session
+              from tests.ci_verdicts import expected_failures
+
+              scope = json.loads(read('scope.json'))
+              args = read('args').splitlines()
+              rc = status('test')
+              d = read_session(p / 'pytest')
+              owners = list((p / 'safe').glob('run-*/result.json'))
+              owner = json.loads(owners[0].read_text()) if len(owners) == 1 else {}
+              stop = owner.get('stopped')
+              why = ('deps_not_ready' if os.environ['DEPS'] != 'success' else
+                     'deadline' if rc == 124 and stop == 'timeout' else 'signal' if isinstance(stop, str) and re.fullmatch(r'signal \d+', stop)
+                     else 'containment_or_evidence' if owner.get('containment_error') or owner.get('evidence_error')
+                     else 'launch_error' if owner.get('launch_error') else 'pytest_exit' if owner.get('execution') == 'executed'
+                     and type(rc) is int and rc == owner.get('returncode') else 'unconfirmed')
+              selected = d['selected'] or []
+              file_of = lambda t: t.split('::', 1)[0]
+              expected = set(map(file_of, args))
+              observed = set(map(file_of, selected + d['collection_skips']))
+              rows = d['rows']
+              passes = _ran_whole(d)[0] - {r['nodeid'] for r in rows if r.get('wasxfail') is not None}
+              xfail = set(expected_failures(rows))
+              failed = {r['nodeid'] for r in rows if r['outcome'] == 'failed' or r['phase'] == 'crash'}
+              skipped = {r['nodeid'] for r in rows if r['outcome'] == 'skipped'} - failed - xfail
+              tried = {r['nodeid'] for r in rows if r['phase'] == 'call' and not r.get('is_subtest') and r['nodeid'] not in skipped}
+              calls = _parent_calls(d)  # None unless every collected test's phases add up
+              unpassed = expected - set(map(file_of, passes))  # each scoped file holds tests: all-skip is not coverage
+              other = set(selected) - passes - skipped - xfail - failed  # XPASS or a missing phase
+              required = {w for w in scope['witnesses'] if file_of(w) in expected}
+              by_name = {}
+              for n in selected:
+                  by_name.setdefault(public_node(n), []).append(n)
+              missing = sorted(w for w in required if not by_name.get(w) or not passes.issuperset(by_name[w]))
+              valid = d['final'] and d['github'] == identity and d['system'] == 'linux'
+              diagnostic = []
+              if (p / 'locations.jsonl').is_file():
+                  for line in read('locations.jsonl').splitlines()[:32]:
+                      try:
+                          n, phase, frames, timeout = json.loads(line)
+                      except ValueError:
+                          continue  # A hard interruption can tear the last record.
+                      diagnostic.append(dict(node=public_node(n), phase=phase, pytest_timeout=timeout is True,
+                                             sites=[site for frame in frames if (site := location(*frame))]))
+              frames = []
+              if (p / 'facade-stack.txt').is_file():
+                  for path, row in re.findall(r'File "([^"\n]+)", line (\d+)', read('facade-stack.txt')):
+                      if Path(path).is_relative_to(Path.cwd()):
+                          site = location(Path(path).relative_to(Path.cwd()).as_posix(), int(row))
+                          if site and site not in frames:
+                              frames.append(site)
+              why = 'pytest_case_timeout' if why == 'pytest_exit' and any(r['pytest_timeout'] for r in diagnostic) else why
+              clean_stop = (owner.get('execution') == 'executed' and stop == '' and owner.get('returncode') == 0
+                            and owner.get('launch_error') == owner.get('containment_error') == owner.get('evidence_error') == ''
+                            and isinstance(owner.get('cleanup'), dict))
+              eligible = (valid and os.environ['TESTS'] == 'success' and rc == d['exit'] == 0 and clean_stop
+                          and calls is not None and not d['collection'] and not failed and not d['running']
+                          and observed == expected and not unpassed and not other and not missing
+                          and set(selected) == (tried | skipped) and len(selected) == len(set(selected)))
+              if lane == 'routing':
+                  eligible = eligible and not d['collection_skips'] and len(selected) == d['collected'] == len(passes) == 222
+              facade = 'tests/test_architecture_facts.py::test_facade_module_query_lists_its_import_consumers'
+              names = lambda nodes: sorted(set(map(public_node, nodes)))[:32]
+              return dict(scope=scope, targets=args, verified=bool(eligible), evidence='final' if valid else 'partial_journal' if not d['final'] and d['evidence'] else 'unbound_or_missing',
+                          exit=rc, cause=why, collected=len(selected) if valid else None, parent_calls=calls,
+                          passed=len(passes), skipped=len(skipped), xfailed=len(xfail),
+                          collection_skipped=len(d['collection_skips']), unaccounted=len(other),
+                          skipped_tests=names(skipped), xfailed_tests=names(xfail),
+                          collection_skips=names(d['collection_skips']), unaccounted_tests=names(other),
+                          safe_elapsed_seconds=owner.get('elapsed_seconds'),
+                          modules_seen=sorted(observed) if valid else None, unexecuted_modules=sorted(expected - set(map(file_of, tried))),
+                          modules_without_full_pass=names(unpassed),
+                          required_witnesses=sorted(required), missing_witnesses=missing, failed=sorted(map(public_node, failed | set(d['collection'])))[:32],
+                          unfinished=list(map(public_node, d['running'][:12])), diagnostics=diagnostic, facade_stack_locations=frames[:16],
+                          facade_seconds={r['phase']: r.get('duration_seconds') for r in rows if r['nodeid'] == facade})
+
+          def lint_delta():
+              setup, a, b = (status(n) for n in ('lint-setup', 'ruff-base', 'ruff-head'))
+              result = dict(setup_exit=setup, base_exit=a, head_exit=b, verified=False)
+              if setup != 0 or a != 0 or b != 0:  # --exit-zero: another status means the tree was not linted
+                  return result
+              old_root = p / 'base'
+              base_files = set(os.fsdecode(git('ls-tree', '-r', '--name-only', '-z', subject['BASE'])).split('\0')) - {''}
+              def findings(side, directory, allowed):
+                  rows = json.loads(read(f'ruff-{side}.json'))
+                  assert isinstance(rows, list)
+                  records, sites = Counter(), {}
+                  for row in rows:
+                      path = (directory / row['filename']).resolve().relative_to(directory).as_posix()
+                      start, code, message = row['location'], row['code'], row['message']
+                      assert (re.fullmatch(r'F\d{3}', code) and location(path, start['row'], allowed)
+                              and type(start['column']) is int)
+                      # The identity of lint_findings in scripts/post_merge_check.py, never a line that moves with
+                      # edits above it; counted, so one more copy of a known finding is still added.
+                      name = re.search(r'`([^`]+)`', message)
+                      key = (path, code, name.group(1) if name else message)
+                      records[key] += 1
+                      sites.setdefault(key, []).append([start['row'], start['column']])
+                  return records, sites
+              old, old_sites = findings('base', old_root, base_files)
+              new, new_sites = findings('head', Path.cwd(), tracked)
+              def publish(items, sites):  # coordinates only; the name and message stay private
+                  return [dict(file=key[0], code=key[1], count=n, sites=sorted(sites[key])[:5])
+                          for key, n in sorted(items.items())[:40]]
+              added, removed = new - old, old - new
+              result.update(base=sum(old.values()), head=sum(new.values()), unchanged=sum((old & new).values()),
+                            added=sum(added.values()), removed=sum(removed.values()),
+                            added_locations=publish(added, new_sites), removed_locations=publish(removed, old_sites),
+                            verified=not added)
+              return result
+
+          def project(fn, unavailable):
+              try:
+                  return fn()
+              except Exception:
+                  return dict(verified=False, evidence=unavailable)  # never publish tracebacks
+          report['test'] = project(measure, 'scope_or_projection_error' if os.environ['DEPS'] == 'success' else 'deps_not_ready')
+          if lane == 'routing':
+              report['ruff'] = project(lint_delta, 'lint_projection_error')
+          try:  # the interpreter that ran the tests, as its own pytest export names it
+              version = json.loads(read('pytest/results.json'))['environment']['python']
+              report['python'] = version if re.fullmatch(r'\d+\.\d+\.\d+', version) else None
+          except (OSError, ValueError, KeyError, TypeError):
+              report['python'] = None
+          report['verified'] = bool(source_ok and report['python'] and report['test']['verified']
+                                    and (lane != 'routing' or report['ruff']['verified']))
+          (root / 'public' / 'proof.json').write_text(json.dumps(report) + '\n')
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
+              stream.write(f"{lane}: **{'verified' if report['verified'] else 'failed or incomplete'}**; "
+                           f"cause={report['test'].get('cause', report['test'].get('evidence'))}; "
+                           f"python={report['python']}; checkout_bound={source_ok}.\n")
+          raise SystemExit(not report['verified'])
+          PY
+      - name: Upload the sanitized projection only
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: route-follow-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/route-follow/public/proof.json
+          if-no-files-found: error
+          retention-days: 5
+
+  reconcile:
+    needs: qualify
+    if: ${{ always() && !cancelled() && github.event.created && !github.event.deleted && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: route-follow-*-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/route-follow-results
+      - name: Verify the exact union of completed lanes
+        env:
+          QUALIFY: ${{ needs.qualify.result }}
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          from collections import Counter
+          import json, os
+          from pathlib import Path
+
+          lanes = {'routing', 'architecture', 'contracts', 'runtime', 'support'}
+          identity = {k: os.environ[f'GITHUB_{k.upper()}'] for k in ('sha', 'run_id', 'run_attempt')}
+          subject = {k: os.environ[k] for k in ('BASE', 'EXPECTED_COMMIT', 'EXPECTED_TREE')}
+          root = Path(os.environ['RUNNER_TEMP']) / 'route-follow-results'
+          missing, invalid, reports, pythons = [], [], {}, {}
+          for lane in sorted(lanes):
+              artifact = f"route-follow-{lane}-{identity['sha']}-{identity['run_id']}-{identity['run_attempt']}"
+              try:
+                  row = json.loads((root / artifact / 'proof.json').read_text())
+              except (OSError, ValueError):
+                  missing.append(lane)
+                  continue
+              if row['lane'] != lane or row['identity'] != identity or row['subject'] != subject or not row['verified']:
+                  invalid.append(lane)
+              reports[lane] = row['test']
+              pythons[lane] = row.get('python')
+          union_ok = False
+          if not missing and not invalid:
+              route, *support = [reports[k] for k in ['routing', 'architecture', 'contracts', 'runtime', 'support']]
+              scope = route['scope']
+              file_of = lambda t: t.split('::', 1)[0]
+              union_ok = (all(r['scope'] == scope for r in support) and route['targets'] == scope['routing']
+                          and Counter(t for r in support for t in r['targets']) == Counter(scope['supporting'])
+                          and Counter(m for r in support for m in r['modules_seen']) == Counter(set(map(file_of, scope['supporting'])))
+                          and Counter(w for r in support for w in r['required_witnesses']) == Counter(scope['witnesses']))
+          one_python = len(set(pythons.values())) == 1 and all(pythons.values())
+          ok = union_ok and one_python and os.environ['QUALIFY'] == 'success'
+          counted = ('passed', 'skipped', 'xfailed', 'collection_skipped', 'unaccounted')  # passed = full passes
+          summary = dict(verified=ok, exact_completed_union=union_ok, missing_lanes=missing, invalid_lanes=invalid,
+                         one_python=one_python, python=pythons,
+                         outcomes={lane: {k: row.get(k) for k in counted} for lane, row in reports.items()},
+                         routing_modules=5, support_whole_modules=41, support_narrow_only=3, required_witnesses=11)
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
+              stream.write('```json\n' + json.dumps(summary, indent=2) + '\n```\n')
+          raise SystemExit(not ok)
+          PY
