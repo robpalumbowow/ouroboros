@@ -1,0 +1,59 @@
+# Temporary verification branch only; never part of the product PR.
+name: QA 4917 evolution dispatch
+'on':
+  push:
+    branches: ['qa/4917-evolution']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    env:
+      PRODUCT: cc1587be602e34cb29cf1cc4afbff532538ac19f
+      BASE: 17b419e732b0acbd29bafbe9108164c431322d4f
+      OUROBOROS_PREFLIGHT_TEST_WORKERS: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the product and separate workflow commits
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT"
+          test "$(git show -s --format=%P "$PRODUCT")" = "$BASE"
+          test "$(git diff --name-status "$PRODUCT" HEAD)" = $'A\t.github/workflows/qa-4917-evolution.yml'
+          test "$(git diff --name-status "$BASE" "$PRODUCT")" = $'M\ttests/test_evolution_scheduler.py'
+          git switch --detach "$PRODUCT"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$RUNNER_TEMP/4917-evolution"
+          printf '%s\n' "$GITHUB_SHA" "$PRODUCT" "$(git rev-parse 'HEAD^{tree}')" "$BASE" > "$RUNNER_TEMP/4917-evolution/subject.txt"
+      - name: Put Windows temp on the work disk
+        if: runner.os == 'Windows'
+        run: printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+      - name: Exercise the repaired scheduler and handoff clock
+        timeout-minutes: 8
+        run: |
+          python scripts/run_tests.py --lane-pass parallel --evidence-dir "$RUNNER_TEMP/4917-evolution/pytest" \
+            tests/test_evolution_scheduler.py \
+            tests/test_execution_timeout_runtime.py::test_remote_execution_bound_uses_dispatch_even_when_worker_initialization_is_delayed
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: qa4917-evolution-${{ runner.os }}
+          path: ${{ runner.temp }}/4917-evolution/
+          if-no-files-found: error
